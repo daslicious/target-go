@@ -1,0 +1,224 @@
+package main
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	target "github.com/daslicious/target-go"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// mcpRenewWindow: before a tool call, the login is renewed if the token has less than this left.
+const mcpRenewWindow = 2 * time.Minute
+
+// accounts opens the saved logins the MCP server can use: every session-<name>.json in the session
+// directory, or only the file given with -session / $TARGET_SESSION.
+type accounts struct {
+	app     *app
+	names   []string
+	def     string
+	clients map[string]*target.Client
+}
+
+func (a *app) accounts() (*accounts, error) {
+	acc := &accounts{app: a, clients: map[string]*target.Client{}}
+	if a.sessionFile != "" {
+		name := statusOf(a.sessionFile, &target.Session{}).Account
+		acc.names, acc.def = []string{name}, name
+		return acc, nil
+	}
+	files, err := filepath.Glob(filepath.Join(a.sessionDir, "session-*.json"))
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range files {
+		acc.names = append(acc.names, strings.TrimSuffix(strings.TrimPrefix(filepath.Base(f), "session-"), ".json"))
+	}
+	if len(acc.names) == 0 {
+		return nil, fmt.Errorf("%w: no saved Target logins in %s (save one with target-cli set-session)", target.ErrNotAuthenticated, a.sessionDir)
+	}
+	acc.def = a.account
+	if !slices.Contains(acc.names, acc.def) {
+		acc.def = acc.names[0]
+	}
+	return acc, nil
+}
+
+func (acc *accounts) path(name string) (string, error) {
+	if acc.app.sessionFile != "" {
+		return acc.app.sessionFile, nil
+	}
+	return target.SessionPath(acc.app.sessionDir, name)
+}
+
+// client returns the named login's client (the default for ""), renewed if needed.
+func (acc *accounts) client(ctx context.Context, name string) (*target.Client, string, error) {
+	if name == "" {
+		name = acc.def
+	}
+	if !slices.Contains(acc.names, name) {
+		return nil, name, fmt.Errorf("no saved Target login %q (have: %s)", name, strings.Join(acc.names, ", "))
+	}
+	client := acc.clients[name]
+	if client == nil {
+		path, err := acc.path(name)
+		if err != nil {
+			return nil, name, err
+		}
+		if client, err = target.Open(path, acc.app.opts...); err != nil {
+			return nil, name, err
+		}
+		acc.clients[name] = client
+	}
+	if _, err := client.EnsureFresh(ctx, mcpRenewWindow); err != nil {
+		return nil, name, err
+	}
+	return client, name, nil
+}
+
+type listOrdersInput struct {
+	Account string `json:"account,omitempty" jsonschema:"which saved Target login to use; omit for the default"`
+	Days    int    `json:"days,omitempty" jsonschema:"how many days back to list, 1 to 730 (default 30); ignored when since is set"`
+	Since   string `json:"since,omitempty" jsonschema:"first day to list, YYYY-MM-DD"`
+	Until   string `json:"until,omitempty" jsonschema:"last day to list, YYYY-MM-DD (default: today)"`
+	Kind    string `json:"kind,omitempty" jsonschema:"online, store, or all (default)"`
+}
+
+type listOrdersOutput struct {
+	Account  string           `json:"account"`
+	Orders   []target.Summary `json:"orders"`
+	Complete bool             `json:"complete" jsonschema:"false if older orders in the period were left out (page limit)"`
+}
+
+type getOrderInput struct {
+	Account string `json:"account,omitempty" jsonschema:"which saved Target login to use; omit for the default"`
+	ID      string `json:"id" jsonschema:"an online order number (digits) or an in-store receipt id (digit groups joined by dashes), from list_orders"`
+}
+
+type loginStatusInput struct {
+	Account string `json:"account,omitempty" jsonschema:"one saved login; omit for all"`
+}
+
+type loginStatusOutput struct {
+	Logins []loginStatus `json:"logins"`
+}
+
+// closedWorld marks a tool that doesn't reach target.com.
+var closedWorld = false
+
+// newMCPServer builds the MCP server. Tool calls are handled one at a time: Target paces requests
+// anyway, and a client's session must not be renewed while another call uses it.
+func (a *app) newMCPServer(acc *accounts) *mcp.Server {
+	instructions := fmt.Sprintf(`Reads the user's own target.com order history: online orders, and in-store purchases linked to their Target Circle account.
+Use list_orders to find orders (it has no prices), then get_order for one order's items, prices, payments and, for an online order, its card charges.
+Requests to Target are paced 3-5 seconds apart: list_orders takes a few seconds per 10 orders, get_order 5-20 seconds, so fetch only the orders you need.
+Saved logins: %s (default %s). In-store purchases can show up under several logins that share a Target Circle account.`, strings.Join(acc.names, ", "), acc.def)
+	server := mcp.NewServer(&mcp.Implementation{Name: "target-orders", Title: "Target orders", Version: version}, &mcp.ServerOptions{Instructions: instructions})
+	var mu sync.Mutex
+
+	readsTarget := &mcp.ToolAnnotations{ReadOnlyHint: true}
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_orders",
+		Title:       "List Target orders",
+		Description: "Lists Target online orders and in-store purchases placed in a period, newest first, with their totals and item names (no prices).",
+		Annotations: readsTarget,
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in listOrdersInput) (*mcp.CallToolResult, listOrdersOutput, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		opts, err := listOptions(cmp.Or(in.Days, 30), in.Since, in.Until, in.Kind, time.Now())
+		if err != nil {
+			return nil, listOrdersOutput{}, err
+		}
+		client, name, err := acc.client(ctx, in.Account)
+		if err != nil {
+			return nil, listOrdersOutput{}, toolError(err)
+		}
+		summaries, complete, err := client.Summaries(ctx, opts)
+		if err != nil {
+			return nil, listOrdersOutput{}, toolError(err)
+		}
+		if summaries == nil {
+			summaries = []target.Summary{}
+		}
+		return nil, listOrdersOutput{Account: name, Orders: summaries, Complete: complete}, nil
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "get_order",
+		Title:       "Get a Target order",
+		Description: "Gets one Target online order or in-store receipt: items with prices and Target's product categories, totals, payments, and for an online order each card charge (an order shipped in parts can be charged once per shipment) with the lines it paid for.",
+		Annotations: readsTarget,
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in getOrderInput) (*mcp.CallToolResult, *target.Purchase, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if strings.TrimSpace(in.ID) == "" {
+			return nil, nil, errors.New("id is required")
+		}
+		client, _, err := acc.client(ctx, in.Account)
+		if err != nil {
+			return nil, nil, toolError(err)
+		}
+		p, err := client.Purchase(ctx, strings.TrimSpace(in.ID))
+		if err != nil {
+			return nil, nil, toolError(err)
+		}
+		return nil, p, nil
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "login_status",
+		Title:       "Target login status",
+		Description: "Shows the saved Target logins and when their access tokens expire, without contacting Target. An expired access token is renewed on the next call.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: &closedWorld},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in loginStatusInput) (*mcp.CallToolResult, loginStatusOutput, error) {
+		out := loginStatusOutput{Logins: []loginStatus{}}
+		for _, name := range acc.names {
+			if in.Account != "" && in.Account != name {
+				continue
+			}
+			path, err := acc.path(name)
+			if err != nil {
+				return nil, out, err
+			}
+			session, err := target.LoadSession(path)
+			if err != nil {
+				return nil, out, err
+			}
+			st := statusOf(path, session)
+			st.Account = name
+			out.Logins = append(out.Logins, st)
+		}
+		if len(out.Logins) == 0 {
+			return nil, out, fmt.Errorf("no saved Target login %q (have: %s)", in.Account, strings.Join(acc.names, ", "))
+		}
+		return nil, out, nil
+	})
+	return server
+}
+
+// toolError adds what to do about a login or bot-protection error.
+func toolError(err error) error {
+	switch {
+	case errors.Is(err, target.ErrNotAuthenticated):
+		return fmt.Errorf("%w. The saved Target login no longer works; the user must save a new one with target-cli set-session", err)
+	case errors.Is(err, target.ErrBlocked):
+		return fmt.Errorf("%w. Target's bot protection answered; wait an hour or more before trying again", err)
+	}
+	return err
+}
+
+func (a *app) serveMCP(ctx context.Context) error {
+	acc, err := a.accounts()
+	if err != nil {
+		return err
+	}
+	a.logger.Info("serving Target orders over MCP", "logins", strings.Join(acc.names, ","), "default", acc.def)
+	return a.newMCPServer(acc).Run(ctx, &mcp.StdioTransport{})
+}
