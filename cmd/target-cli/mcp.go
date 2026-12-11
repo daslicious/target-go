@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -272,6 +273,10 @@ func (r *statusRecorder) Flush() {
 
 func (a *app) logMCPRequest(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if a.logger == nil || !a.logger.Enabled(r.Context(), slog.LevelDebug) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		var rpcMethod, reqProto string
 		if r.Body != nil {
 			body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
@@ -292,19 +297,17 @@ func (a *app) logMCPRequest(next http.Handler) http.Handler {
 		}
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
-		if a.logger != nil {
-			a.logger.Info("mcp http request",
-				"http_method", r.Method,
-				"rpc_method", rpcMethod,
-				"req_proto", reqProto,
-				"hdr_proto", r.Header.Get("MCP-Protocol-Version"),
-				"accept", r.Header.Get("Accept"),
-				"has_req_session", r.Header.Get("Mcp-Session-Id") != "",
-				"status", rec.status,
-				"resp_ct", rec.Header().Get("Content-Type"),
-				"has_resp_session", rec.Header().Get("Mcp-Session-Id") != "",
-			)
-		}
+		a.logger.Debug("mcp http request",
+			"http_method", r.Method,
+			"rpc_method", rpcMethod,
+			"req_proto", reqProto,
+			"hdr_proto", r.Header.Get("MCP-Protocol-Version"),
+			"accept", r.Header.Get("Accept"),
+			"has_req_session", r.Header.Get("Mcp-Session-Id") != "",
+			"status", rec.status,
+			"resp_ct", rec.Header().Get("Content-Type"),
+			"has_resp_session", rec.Header().Get("Mcp-Session-Id") != "",
+		)
 	})
 }
 
