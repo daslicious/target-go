@@ -104,6 +104,30 @@ claude mcp add target-orders -- target-cli mcp
 Other clients: run `target-cli mcp` as a stdio server, with `TARGET_SESSION_DIR` set if the logins
 aren't in `~/.config/target-go`.
 
+For remote clients (or running in a container behind an OAuth proxy), use Streamable HTTP:
+
+```bash
+target-cli mcp -transport streamable-http -host 0.0.0.0 -port 8000
+```
+
+This serves the MCP endpoint at `/mcp` and a health check at `/health` (which never contacts
+Target). Saved logins in `TARGET_SESSION_DIR` are discovered dynamically, so adding or replacing
+a login with `target-cli -account <name> set-session` takes effect without restarting the server.
+
+### Docker
+
+The included `Dockerfile` builds a non-root container running `target-cli mcp` over Streamable
+HTTP on port `8000` with `TARGET_SESSION_DIR=/home/app/.config/target-go`:
+
+```bash
+docker run -d --name target-mcp -p 127.0.0.1:8000:8000 \
+  -v ./target-sessions:/home/app/.config/target-go \
+  ghcr.io/daslicious/target-go:latest
+
+# Save one or more logins into the running container:
+pbpaste | docker exec -i target-mcp target-cli -account default set-session
+```
+
 ## Library
 
 ```go

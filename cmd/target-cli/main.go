@@ -37,7 +37,8 @@ Commands:
                        charges (one to four more requests per order)
   order ID             one online order (with its charges) or in-store receipt
   raw PATH             GET any api.target.com path and print Target's JSON as is
-  mcp                  serve the orders to an AI assistant (MCP over stdin/stdout)
+  mcp [-transport stdio|streamable-http] [-host ADDR] [-port PORT]
+                       serve the orders to an AI assistant (MCP over stdio or Streamable HTTP)
   version              print the version
 
 Flags:
@@ -140,7 +141,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	case "raw":
 		err = a.raw(ctx, rest)
 	case "mcp":
-		err = a.serveMCP(ctx)
+		err = a.serveMCP(ctx, rest)
 	case "version":
 		_, err = fmt.Fprintln(stdout, "target-cli", version)
 	case "help", "-h", "--help":
