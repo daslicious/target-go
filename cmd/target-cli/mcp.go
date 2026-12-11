@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -251,6 +254,60 @@ func toolError(err error) error {
 	return err
 }
 
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (a *app) logMCPRequest(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpcMethod, reqProto string
+		if r.Body != nil {
+			body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+			r.Body.Close()
+			if err == nil {
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				var peek struct {
+					Method string `json:"method"`
+					Params struct {
+						ProtocolVersion string `json:"protocolVersion"`
+					} `json:"params"`
+				}
+				if json.Unmarshal(body, &peek) == nil {
+					rpcMethod = peek.Method
+					reqProto = peek.Params.ProtocolVersion
+				}
+			}
+		}
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		if a.logger != nil {
+			a.logger.Info("mcp http request",
+				"http_method", r.Method,
+				"rpc_method", rpcMethod,
+				"req_proto", reqProto,
+				"hdr_proto", r.Header.Get("MCP-Protocol-Version"),
+				"accept", r.Header.Get("Accept"),
+				"has_req_session", r.Header.Get("Mcp-Session-Id") != "",
+				"status", rec.status,
+				"resp_ct", rec.Header().Get("Content-Type"),
+				"has_resp_session", rec.Header().Get("Mcp-Session-Id") != "",
+			)
+		}
+	})
+}
+
 func (a *app) newMCPHTTPHandler(acc *accounts) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
@@ -263,7 +320,7 @@ func (a *app) newMCPHTTPHandler(acc *accounts) http.Handler {
 		Logger:         a.logger,
 		SessionTimeout: 30 * time.Minute,
 	})
-	mux.Handle("/mcp", mcpHandler)
+	mux.Handle("/mcp", a.logMCPRequest(mcpHandler))
 	return mux
 }
 
