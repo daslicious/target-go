@@ -243,11 +243,10 @@ func TestListOptions(t *testing.T) {
 func connectMCP(t *testing.T, f *fakeTarget) *mcp.ClientSession {
 	t.Helper()
 	a := &app{stderr: &bytes.Buffer{}, account: "default", sessionDir: os.Getenv("TARGET_SESSION_DIR"), opts: f.options()}
-	acc, err := a.accounts()
-	require.NoError(t, err)
+	acc := a.newAccounts()
 	ctx := context.Background()
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	_, err = a.newMCPServer(acc).Connect(ctx, serverTransport, nil)
+	_, err := a.newMCPServer(acc).Connect(ctx, serverTransport, nil)
 	require.NoError(t, err)
 	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(ctx, clientTransport, nil)
 	require.NoError(t, err)
@@ -323,4 +322,88 @@ func TestMCPServer(t *testing.T) {
 	res = callTool(t, s, "list_orders", map[string]any{}, nil)
 	assert.True(t, res.IsError)
 	assert.Contains(t, toolText(res), "target-cli set-session")
+}
+
+func TestMCPHTTPServer(t *testing.T) {
+	f := newFakeTarget(t)
+	sessionDir(t, time.Now().Add(3*time.Hour), "default", "partner")
+
+	a := &app{stderr: &bytes.Buffer{}, account: "default", sessionDir: os.Getenv("TARGET_SESSION_DIR"), opts: f.options()}
+	acc := a.newAccounts()
+	srv := httptest.NewServer(a.newMCPHTTPHandler(acc))
+	t.Cleanup(srv.Close)
+
+	resp, err := http.Get(srv.URL + "/health")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Empty(t, f.paths, "/health does not contact Target")
+
+	ctx := context.Background()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-http", Version: "1"}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: srv.URL + "/mcp"}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = session.Close() })
+
+	var status loginStatusOutput
+	res := callTool(t, session, "login_status", map[string]any{}, &status)
+	require.False(t, res.IsError, toolText(res))
+	require.Len(t, status.Logins, 2)
+
+	var list listOrdersOutput
+	res = callTool(t, session, "list_orders", map[string]any{"since": "2026-09-01", "kind": "online", "account": "partner"}, &list)
+	require.False(t, res.IsError, toolText(res))
+	assert.Equal(t, "partner", list.Account)
+	require.Len(t, list.Orders, 1)
+}
+
+func TestMCPDynamicAccountDiscovery(t *testing.T) {
+	f := newFakeTarget(t)
+	dir := sessionDir(t, time.Now().Add(3*time.Hour))
+	s := connectMCP(t, f)
+
+	var status loginStatusOutput
+	res := callTool(t, s, "login_status", map[string]any{}, &status)
+	require.False(t, res.IsError, toolText(res))
+	assert.Empty(t, status.Logins)
+
+	res = callTool(t, s, "list_orders", map[string]any{}, nil)
+	assert.True(t, res.IsError)
+	assert.Contains(t, toolText(res), "target-cli set-session")
+
+	// Save two accounts while the server is already running; both should be picked up immediately.
+	for _, name := range []string{"alice", "bob"} {
+		path, err := target.SessionPath(dir, name)
+		require.NoError(t, err)
+		require.NoError(t, target.SaveSession(path, &target.Session{
+			Cookie:  "accessToken=" + testJWT("1000", "R", time.Now().Add(3*time.Hour)) + "; refreshToken=TGT.old; v=1",
+			SavedAt: time.Now().UTC(),
+		}))
+	}
+
+	res = callTool(t, s, "login_status", map[string]any{}, &status)
+	require.False(t, res.IsError, toolText(res))
+	require.Len(t, status.Logins, 2)
+	assert.Equal(t, "alice", status.Logins[0].Account)
+	assert.Equal(t, "bob", status.Logins[1].Account)
+
+	var list listOrdersOutput
+	res = callTool(t, s, "list_orders", map[string]any{"since": "2026-09-01", "kind": "online", "account": "bob"}, &list)
+	require.False(t, res.IsError, toolText(res))
+	assert.Equal(t, "bob", list.Account)
+	require.Len(t, list.Orders, 1)
+}
+
+func TestMCPFlagsValidation(t *testing.T) {
+	f := newFakeTarget(t)
+	sessionDir(t, time.Now().Add(3*time.Hour), "default")
+	for _, args := range [][]string{
+		{"mcp", "-transport", "sse"},
+		{"mcp", "-transport", "streamable-http", "-port", "0"},
+		{"mcp", "-transport", "streamable-http", "-port", "70000"},
+		{"mcp", "extra"},
+	} {
+		code, _, _ := runCLI(t, f, "", args...)
+		assert.Equal(t, exitUsage, code, "%v", args)
+	}
 }
