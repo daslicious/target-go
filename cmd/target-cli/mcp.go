@@ -317,8 +317,8 @@ func (a *app) newMCPHTTPHandler(acc *accounts) http.Handler {
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
 		return a.newMCPServer(acc)
 	}, &mcp.StreamableHTTPOptions{
-		Logger:         a.logger,
-		SessionTimeout: 30 * time.Minute,
+		Stateless: true,
+		Logger:    a.logger,
 	})
 	mux.Handle("/mcp", a.logMCPRequest(mcpHandler))
 	return mux
